@@ -1,0 +1,141 @@
+rules_version = '2';
+
+// food log のセキュリティルール。
+// リーダーだけが退会やコミュニティの破棄をできる、参加者だけがチャットを読める、
+// といった制限を、サーバー側で強制します。
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function me() { return request.auth.uid; }
+
+    function communityPath(cid) { return /databases/$(database)/documents/communities/$(cid); }
+    function memberPath(cid, uid) { return /databases/$(database)/documents/members/$(cid + '__' + uid); }
+    function banPath(cid, uid) { return /databases/$(database)/documents/bans/$(cid + '__' + uid); }
+
+    function isLeader(cid) { return exists(communityPath(cid)) && get(communityPath(cid)).data.owner == me(); }
+    function isMember(cid) { return exists(memberPath(cid, me())); }
+
+    // 端末の時計を、サーバーの時刻から前後10分以内に限る(連続投稿の日数を偽装できないように)
+    function freshTime(t) {
+      return t is number
+        && t > request.time.toMillis() - 600000
+        && t < request.time.toMillis() + 600000;
+    }
+
+    // 表示名、ひとこと、プロフィール写真。本人だけが書けます。
+    match /users/{uid} {
+      allow read: if signedIn();
+      allow create, update: if signedIn() && uid == me()
+        && request.resource.data.keys().hasOnly(['name', 'bio', 'photo'])
+        && request.resource.data.name is string
+        && request.resource.data.name.size() >= 1 && request.resource.data.name.size() <= 40
+        && request.resource.data.get('bio', '') is string
+        && request.resource.data.get('bio', '').size() <= 200
+        && request.resource.data.get('photo', '') is string
+        && request.resource.data.get('photo', '').size() <= 500
+        && (request.resource.data.get('photo', '') == '' || request.resource.data.get('photo', '').matches('https://.*'));
+      allow delete: if false;
+    }
+
+    match /posts/{postId} {
+      allow read: if signedIn();
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['uid', 'title', 'caption', 'recipe', 'category', 'communityId', 'image', 'createdAt'])
+        && request.resource.data.uid == me()
+        && request.resource.data.title is string
+        && request.resource.data.title.size() >= 1 && request.resource.data.title.size() <= 60
+        && request.resource.data.get('caption', '') is string && request.resource.data.get('caption', '').size() <= 500
+        && request.resource.data.get('recipe', '') is string && request.resource.data.get('recipe', '').size() <= 3000
+        && request.resource.data.category is string && request.resource.data.category.size() <= 30
+        && freshTime(request.resource.data.createdAt)
+        && (request.resource.data.get('image', null) == null
+            || (request.resource.data.image is string && request.resource.data.image.size() < 300000))
+        && (request.resource.data.get('communityId', null) == null
+            || isMember(request.resource.data.communityId));
+      allow update: if false;
+      allow delete: if signedIn() && resource.data.uid == me();
+    }
+
+    // ドキュメントIDは「投稿ID__ユーザーID」。1人が1投稿に1回だけいいねできます。
+    match /likes/{likeId} {
+      allow read: if signedIn();
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['postId', 'uid'])
+        && request.resource.data.uid == me()
+        && likeId == request.resource.data.postId + '__' + me()
+        && exists(/databases/$(database)/documents/posts/$(request.resource.data.postId));
+      allow update: if false;
+      allow delete: if signedIn() && resource.data.uid == me();
+    }
+
+    // ドキュメントIDは「フォローする人__される人」。
+    match /follows/{followId} {
+      allow read: if signedIn();
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['from', 'to'])
+        && request.resource.data.from == me()
+        && request.resource.data.to is string
+        && request.resource.data.to != me()
+        && followId == request.resource.data.from + '__' + request.resource.data.to;
+      allow update: if false;
+      allow delete: if signedIn() && resource.data.from == me();
+    }
+
+    // コミュニティ。作った人がリーダー(owner)です。
+    match /communities/{cid} {
+      allow read: if signedIn();
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['name', 'description', 'owner', 'createdAt'])
+        && request.resource.data.owner == me()
+        && request.resource.data.name is string
+        && request.resource.data.name.size() >= 1 && request.resource.data.name.size() <= 30
+        && request.resource.data.get('description', '') is string
+        && request.resource.data.get('description', '').size() <= 200
+        && freshTime(request.resource.data.createdAt);
+      allow update: if false;
+      allow delete: if signedIn() && resource.data.owner == me();
+    }
+
+    // ドキュメントIDは「コミュニティID__ユーザーID」。
+    match /members/{memberId} {
+      allow read: if signedIn();
+      // 自分だけが参加できます。退会させられた人は参加できません。
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['cid', 'uid'])
+        && request.resource.data.uid == me()
+        && memberId == request.resource.data.cid + '__' + me()
+        && exists(communityPath(request.resource.data.cid))
+        && !exists(banPath(request.resource.data.cid, me()));
+      allow update: if false;
+      // 退会は本人が、退会させるのはリーダーだけができます。
+      allow delete: if signedIn()
+        && (resource.data.uid == me() || isLeader(resource.data.cid));
+    }
+
+    // 退会させられた人の一覧。リーダーだけが書けます。
+    match /bans/{banId} {
+      allow read: if signedIn();
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['cid', 'uid'])
+        && isLeader(request.resource.data.cid)
+        && request.resource.data.uid != me()
+        && banId == request.resource.data.cid + '__' + request.resource.data.uid;
+      allow update: if false;
+      allow delete: if signedIn() && isLeader(resource.data.cid);
+    }
+
+    // チャット。参加者だけが読めて、書けます。
+    match /communities/{cid}/messages/{messageId} {
+      allow read: if signedIn() && isMember(cid);
+      allow create: if signedIn() && isMember(cid)
+        && request.resource.data.keys().hasOnly(['uid', 'text', 'createdAt'])
+        && request.resource.data.uid == me()
+        && request.resource.data.text is string
+        && request.resource.data.text.size() >= 1 && request.resource.data.text.size() <= 500
+        && freshTime(request.resource.data.createdAt);
+      allow update: if false;
+      allow delete: if signedIn() && (resource.data.uid == me() || isLeader(cid));
+    }
+  }
+}
