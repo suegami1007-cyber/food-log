@@ -186,6 +186,10 @@
   body { overflow-x: hidden; }
   main.wrap { touch-action: pan-y; }
   .bsec { width: 100%; }
+  .tblwrap { overflow-x: auto; max-width: 100%; }
+  .tbl { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
+  .tbl th, .tbl td { padding: 8px 6px; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; }
+  .tbl th { color: var(--muted); font-weight: 700; }
   .bgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 150px), 1fr)); gap: 10px; }
   .bcard { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 14px; display: grid; justify-items: center; gap: 6px; text-align: center; min-width: 0; }
   .bcard strong { font-size: 14px; overflow-wrap: anywhere; }
@@ -354,7 +358,8 @@
     });
   };
 
-  var state = { posts: [], likes: [], follows: [], bios: {}, communities: [], members: [], bans: [], users: {} };
+  var state = { posts: [], likes: [], follows: [], bios: {}, communities: [], members: [], bans: [], users: {}, challenges: [] };
+  var chalReady = false;
   var me = { id: null, name: '' };
   var canWrite = false, demo = false, ready = false, store = null, signedOut = false;
   var view = { tab: 'home', uid: null, cid: null, ctab: 'posts', q: '', cat: '', prev: 'home' };
@@ -551,6 +556,11 @@
     });
     sub(db.collection('members'), function (s) { state.members = s.docs.map(function (d) { return d.data(); }); changed(); });
     sub(db.collection('bans'), function (s) { state.bans = s.docs.map(function (d) { return d.data(); }); changed(); });
+    // 追加チャレンジは、読めなくても他の画面が止まらないようにします。
+    subs.push(db.collection('challenges').onSnapshot(function (s) {
+      state.challenges = s.docs.map(function (d) { return Object.assign({ id: d.id }, d.data()); });
+      chalReady = true; changed();
+    }, function () { chalReady = true; changed(); }));
 
     return {
       stop: function () { subs.forEach(function (u) { try { u(); } catch (e) {} }); subs = []; clearTimeout(timer); },
@@ -843,7 +853,8 @@
         var shown = defs.filter(function (x) { return ftype === 'all' || x.type === ftype || (ftype === 'count' && x.type === 'days'); });
         list = shown;
         build = function () {
-          return '<div class="chips" role="group" aria-label="ジャンルで絞り込む">' + CHAL_FILTERS.map(function (f) {
+          return (isAdmin ? '<div class="zone chal"><button class="btn small primary" data-act="chaladmin">＋ 限定チャレンジを追加・管理</button></div>' : '') +
+            '<div class="chips" role="group" aria-label="ジャンルで絞り込む">' + CHAL_FILTERS.map(function (f) {
             return '<button class="chf" data-act="chaltype" data-type="' + f[0] + '" aria-pressed="' + (ftype === f[0]) + '">' + f[1] + '</button>';
           }).join('') + '</div>' +
             '<div class="chgrid">' + shown.map(function (x) {
@@ -940,7 +951,7 @@
           (isMe
             ? '<button class="btn" data-act="editbio"' + (canWrite ? '' : ' disabled') + '>プロフィールを編集</button>'
             : '<button class="btn' + (f ? '' : ' primary') + '" data-act="follow" data-uid="' + esc(uid) + '"' + (canWrite ? '' : ' disabled') + '>' + (f ? 'フォロー中' : 'フォローする') + '</button>') +
-          '</section>' + badgeSectionHTML(uid) + '<h2 class="sec">投稿</h2>';
+          '</section>' + (isMe && isAdmin ? '<div class="zone chal"><button class="btn small primary" data-act="admin">管理者メニュー：ログイン記録</button></div>' : '') + badgeSectionHTML(uid) + '<h2 class="sec">投稿</h2>';
         if (!list.length) return head + emptyBlock('まだ投稿がありません。', isMe);
         return head + '<div class="grid">' + list.map(function (p) {
           return '<button class="tile" data-act="open" data-id="' + esc(p.id) + '"><img src="' + esc(imgOf(p)) + '" alt="" loading="lazy"><span>' + esc(p.title) + '</span></button>';
@@ -1016,7 +1027,7 @@
   // 新しく達成したときだけ知らせます（最初に読み込んだときは知らせません）
   var badgeSeen = null;
   function checkBadges() {
-    if (!me.id || !ready) return;
+    if (!me.id || !ready || (!demo && !chalReady)) return;
     var keys = earnedBadges(me.id).map(function (b) { return b.key + ':' + b.c.id; });
     if (badgeSeen) {
       var fresh = earnedBadges(me.id).filter(function (b) { return badgeSeen.indexOf(b.key + ':' + b.c.id) < 0; });
@@ -1141,21 +1152,29 @@
     var y = Number(key.slice(0, 4)), m = Number(key.slice(5)), last = new Date(y, m, 0).getDate();
     var v = VEG[m], g = GENRES[(m - 1) % GENRES.length];
     var period = m + '月1日〜' + m + '月' + last + '日';
-    return [
+    var custom = (state.challenges || []).filter(function (x) { return x.month === key; })
+      .sort(function (a, b) { return (a.createdAt || 0) - (b.createdAt || 0); })
+      .map(function (x) {
+        return { id: 'c_' + x.id, type: 'custom', unit: x.unit, badge: x.badge, title: x.title, sub: m + '月の限定',
+          desc: x.desc || '', goal: x.goal, cats: x.category ? [x.category] : [], kw: x.keywords || [], period: period };
+      });
+    return custom.concat([
       { id: 'seasonal', type: 'seasonal', badge: '旬', title: m + '月の旬チャレンジ', sub: v.t, desc: '旬の食材（' + v.t + '）を使った料理を投稿しよう。', goal: 3, unit: '品', kw: v.kw, period: period },
       { id: 'genre', type: 'genre', badge: g.t, title: g.t + 'チャレンジ', sub: g.t, desc: g.t + 'の料理を投稿しよう。', goal: 3, unit: '品', cats: g.cats, kw: g.kw, period: period },
       { id: 'five', type: 'count', badge: '5品', title: '今月5品チャレンジ', sub: 'ジャンルは問いません', desc: '今月5品の料理を投稿しよう。', goal: 5, unit: '品', period: period },
       { id: 'days', type: 'days', badge: '10日', title: '10日チャレンジ', sub: '投稿した日数で競う', desc: '料理を投稿した日が10日あるとクリアです。', goal: 10, unit: '日', period: period },
       { id: 'recipe', type: 'recipe', badge: 'レシピ', title: 'レシピ付きチャレンジ', sub: 'レシピを書いて投稿', desc: 'レシピを書いた投稿を3品しよう。', goal: 3, unit: '品', period: period },
       { id: 'community', type: 'community', badge: 'コミュ', title: 'コミュニティ投稿チャレンジ', sub: 'コミュニティに投稿', desc: 'コミュニティに投稿した料理を2品しよう。', goal: 2, unit: '品', period: period }
-    ];
+    ]);
   }
   // 投稿がチャレンジの対象かどうか
   function chalMatch(c, p, key) {
     if (!p || monthKey(p.createdAt) !== key) return false;
     if (c.type === 'recipe') return !!(p.recipe && String(p.recipe).trim());
     if (c.type === 'community') return !!p.communityId;
-    if (c.type === 'seasonal' || c.type === 'genre') {
+    // 追加チャレンジで条件が空なら、その月のすべての投稿が対象です。
+    if (c.type === 'custom' && !c.cats.length && !c.kw.length) return true;
+    if (c.type === 'seasonal' || c.type === 'genre' || c.type === 'custom') {
       var text = [p.title, p.caption, p.recipe].join(' ');
       return !!((c.cats && c.cats.indexOf(p.category) > -1) || (c.kw && c.kw.some(function (k) { return text.indexOf(k) > -1; })));
     }
@@ -1166,13 +1185,13 @@
     var out = {}, days = {};
     state.posts.forEach(function (p) {
       if (!chalMatch(c, p, key)) return;
-      if (c.type === 'days') { (days[p.uid] = days[p.uid] || {})[dayKey(p.createdAt)] = 1; }
+      if (c.type === 'days' || c.unit === '日') { (days[p.uid] = days[p.uid] || {})[dayKey(p.createdAt)] = 1; }
       else out[p.uid] = (out[p.uid] || 0) + 1;
     });
-    if (c.type === 'days') Object.keys(days).forEach(function (u) { out[u] = Object.keys(days[u]).length; });
+    if (c.type === 'days' || c.unit === '日') Object.keys(days).forEach(function (u) { out[u] = Object.keys(days[u]).length; });
     return out;
   }
-  var CHAL_FILTERS = [['all', 'すべて'], ['seasonal', '旬の食材'], ['genre', 'ジャンル'], ['count', '品数・日数'], ['recipe', 'レシピ'], ['community', 'コミュニティ']];
+  var CHAL_FILTERS = [['all', 'すべて'], ['custom', '今月の限定'], ['seasonal', '旬の食材'], ['genre', 'ジャンル'], ['count', '品数・日数'], ['recipe', 'レシピ'], ['community', 'コミュニティ']];
 
   function openPostForm(cid, forChal) {
     if (!canWrite) { toast('この画面では投稿できません。'); return; }
@@ -1204,6 +1223,7 @@
       '<label class="fld"><span>ひとこと</span><textarea id="bf-bio" maxlength="200" placeholder="得意な料理や、好きな食材など"></textarea></label>' +
       '<label class="fld"><span>アイコン</span><input id="bf-photo" type="file" accept="image/*"></label>' +
       '<img id="bf-prev" class="av xl" alt="選んだアイコン" hidden>' +
+      '<p class="sub">あなたのユーザーID（管理者の設定に使います）：<code>' + esc(me.id || '') + '</code></p>' +
       '<p class="sub">アイコンを選ばなければ、今のアイコンのままです。表示名・ひとこと・アイコンは、ほかの利用者にも表示されます。</p>' +
       '<p id="bf-err" class="err" role="alert"></p>' +
       '<div class="row"><button type="button" class="btn" data-act="close">キャンセル</button><button type="submit" class="btn primary">保存する</button></div></form>';
@@ -1305,6 +1325,15 @@
     else if (a === 'chaltype') { view.chalType = t.dataset.type; renderList(); }
     else if (a === 'post') openPostForm(t.dataset.cid || (view.tab === 'community' ? view.cid : undefined), t.dataset.chal === '1');
     else if (a === 'newcom') openComForm();
+    else if (a === 'admin') openAdmin();
+    else if (a === 'csv') downloadLoginCsv();
+    else if (a === 'chaladmin') openChalAdmin();
+    else if (a === 'delchal') {
+      // 1回目は確認、2回目で削除します。
+      if (!t.dataset.armed) { t.dataset.armed = '1'; t.textContent = 'もう一度押すと削除'; return; }
+      t.disabled = true;
+      fdb.doc('challenges/' + t.dataset.id).delete().then(function () { toast('削除しました'); closeSheet(); }, fail);
+    }
     else if (a === 'editcom') openComEdit(t.dataset.cid);
     else if (a === 'community') openCommunity(t.dataset.cid);
     else if (a === 'join' && canWrite) {
@@ -1411,6 +1440,8 @@
       if (!txt || !chatState.cid) return;
       inp.value = '';
       store.sendMessage(chatState.cid, txt).catch(function () { inp.value = txt; fail(); });
+    } else if (e.target.id === 'chalf') {
+      await saveChallenge();
     } else if (e.target.id === 'cef') {
       var ename = $('#cef-name').value.trim(), eerr = $('#cef-err'), ego = $('#cef-go');
       if (!ename) { eerr.textContent = 'コミュニティの名前を入力してください。'; $('#cef-name').focus(); return; }
@@ -1465,7 +1496,7 @@
   }
   function resetState() {
     state.posts = []; state.likes = []; state.follows = []; state.bios = {}; state.users = {};
-    state.communities = []; state.members = []; state.bans = [];
+    state.communities = []; state.members = []; state.bans = []; state.challenges = []; chalReady = false;
   }
   function applyAuthUi() {
     document.body.classList.toggle('out', signedOut);
@@ -1483,6 +1514,108 @@
       var el = $('#loginerr'); if (el) el.textContent = m;
     });
   }
+  // ログイン記録（管理者だけが見られます）
+  var isAdmin = false, adminRows = [];
+  function recordLogin(uid) {
+    var ref = fdb.doc('loginStats/' + uid), now = Date.now();
+    ref.update({ lastLoginAt: now, loginCount: firebase.firestore.FieldValue.increment(1) })
+      .catch(function () { return ref.set({ firstLoginAt: now, lastLoginAt: now, loginCount: 1 }); })
+      .catch(function () {});
+  }
+  // 限定チャレンジの追加と削除（管理者のみ）
+  function openChalAdmin() {
+    if (!isAdmin || !fdb) return;
+    openSheet('限定チャレンジの管理');
+    var now = monthKey();
+    var list = state.challenges.slice().sort(function (a, b) { return String(b.month).localeCompare(String(a.month)); });
+    $('#sheetBody').innerHTML =
+      '<form id="chalf" novalidate><h2>限定チャレンジを追加</h2>' +
+      '<label class="fld"><span>対象の月</span><input id="chalf-month" type="month" value="' + now + '"></label>' +
+      '<label class="fld"><span>タイトル</span><input id="chalf-title" maxlength="30" autocomplete="off" placeholder="例: レンジだけ自炊チャレンジ"></label>' +
+      '<label class="fld"><span>説明</span><textarea id="chalf-desc" maxlength="200" placeholder="例: 電子レンジだけで作った料理を投稿しよう。料理名か説明に「レンジ」と書いてね。"></textarea></label>' +
+      '<label class="fld"><span>バッジの文字（4文字まで）</span><input id="chalf-badge" maxlength="4" autocomplete="off" placeholder="例: レンジ"></label>' +
+      '<label class="fld"><span>目標の数</span><input id="chalf-goal" type="number" inputmode="numeric" min="1" max="31" value="3"></label>' +
+      '<label class="fld"><span>数え方</span><select id="chalf-unit"><option value="品">投稿した品数</option><option value="日">投稿した日数</option></select></label>' +
+      '<label class="fld"><span>対象の言葉（任意・「、」で区切る）</span><input id="chalf-kw" maxlength="100" autocomplete="off" placeholder="例: レンジ、電子レンジ"></label>' +
+      '<label class="fld"><span>対象のカテゴリ（任意）</span><select id="chalf-cat"><option value="">指定しない</option>' + CATS.map(function (c) { return '<option>' + esc(c) + '</option>'; }).join('') + '</select></label>' +
+      '<p class="sub">言葉とカテゴリのどちらかに当てはまる投稿が対象です。両方とも空なら、すべての投稿が対象です。</p>' +
+      '<p id="chalf-err" class="err" role="alert"></p>' +
+      '<div class="row"><button type="button" class="btn" data-act="close">閉じる</button><button type="submit" class="btn primary" id="chalf-go">追加する</button></div></form>' +
+      '<h3 class="sec">追加したチャレンジ</h3>' +
+      (list.length ? '<div class="members">' + list.map(function (x) {
+        // 終わった月の分は、獲得済みのバッジが消えないように削除できません。
+        return '<div class="mrow"><span class="name">' + esc(x.month) + '　' + esc(x.title) + '</span>' +
+          (x.month >= now ? '<button type="button" class="btn small" data-act="delchal" data-id="' + esc(x.id) + '">削除</button>' : '<span class="role">終了</span>') + '</div>';
+      }).join('') + '</div>' : '<p class="sub">まだありません。</p>');
+  }
+  async function saveChallenge() {
+    var err = $('#chalf-err'), btn = $('#chalf-go');
+    var month = $('#chalf-month').value, title = $('#chalf-title').value.trim(), badge = $('#chalf-badge').value.trim();
+    var goal = Number($('#chalf-goal').value), unit = $('#chalf-unit').value;
+    var kw = $('#chalf-kw').value.split(/[、,，]/).map(function (k) { return k.trim(); }).filter(Boolean).slice(0, 10);
+    var max = /^\d{4}-\d{2}$/.test(month) ? new Date(Number(month.slice(0, 4)), Number(month.slice(5)), 0).getDate() : 31;
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) { err.textContent = '対象の月を選んでください。'; return; }
+    if (month < monthKey()) { err.textContent = '今月以降の月を選んでください。'; return; }
+    if (!title || !badge) { err.textContent = 'タイトルとバッジの文字を入力してください。'; return; }
+    if (!Number.isInteger(goal) || goal < 1 || goal > (unit === '日' ? max : 31)) { err.textContent = '目標の数は1〜' + (unit === '日' ? max : 31) + 'で入力してください。'; return; }
+    err.textContent = ''; btn.disabled = true;
+    try {
+      await fdb.collection('challenges').add({ month: month, title: title, desc: $('#chalf-desc').value.trim(), badge: badge,
+        goal: goal, unit: unit, keywords: kw, category: $('#chalf-cat').value, createdAt: Date.now() });
+      toast('チャレンジを追加しました');
+      closeSheet();
+    } catch (x) {
+      err.textContent = '追加できませんでした。Firestoreのルールを更新したか確認してください。';
+      btn.disabled = false;
+    }
+  }
+  function checkAdmin(uid) {
+    isAdmin = false;
+    fdb.doc('admins/' + uid).get().then(function (snap) {
+      isAdmin = snap.exists;
+      if (me.id === uid) renderList();
+    }).catch(function () { isAdmin = false; });
+  }
+  function fmtJst(t) {
+    return t ? new Date(t).toLocaleString('ja-JP', { timeZone: 'Asia/Tokyo', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '';
+  }
+  async function openAdmin() {
+    if (!isAdmin || !fdb) return;
+    openSheet('ログイン記録');
+    $('#sheetBody').innerHTML = '<p class="note">読み込み中…</p>';
+    try {
+      var snap = await fdb.collection('loginStats').get();
+      var sk = streaks(), stats = {};
+      snap.docs.forEach(function (doc) { stats[doc.id] = doc.data(); });
+      adminRows = Object.keys(stats).map(function (u) {
+        var st = stats[u];
+        return { name: (state.users[u] || {}).name || '（名前なし）', uid: u, first: st.firstLoginAt || 0, last: st.lastLoginAt || 0,
+          count: st.loginCount || 0, posts: state.posts.filter(function (p) { return p.uid === u; }).length, streak: sk[u] || 0 };
+      }).sort(function (x, y) { return y.last - x.last; });
+      $('#sheetBody').innerHTML = '<h2>ログイン記録</h2><p class="sub">' + adminRows.length + '人 ・ 最終ログインが新しい順</p>' +
+        '<div class="tblwrap"><table class="tbl"><thead><tr><th>表示名</th><th>最終ログイン</th><th>初回</th><th>回数</th><th>投稿</th><th>連続</th></tr></thead><tbody>' +
+        adminRows.map(function (r) {
+          return '<tr><td>' + esc(r.name) + '</td><td>' + esc(fmtJst(r.last)) + '</td><td>' + esc(fmtJst(r.first)) + '</td><td>' + r.count + '</td><td>' + r.posts + '</td><td>' + r.streak + '</td></tr>';
+        }).join('') + '</tbody></table></div>' +
+        '<div class="row" style="margin-top:12px"><button type="button" class="btn" data-act="close">閉じる</button><button type="button" class="btn primary" data-act="csv">CSVで書き出す</button></div>';
+    } catch (x) {
+      $('#sheetBody').innerHTML = '<p class="err">読み込めませんでした。時間をおいて、もう一度お試しください。</p>';
+    }
+  }
+  function downloadLoginCsv() {
+    var head = ['表示名', 'ユーザーID', '初回ログイン', '最終ログイン', 'ログイン回数', '投稿数', '連続投稿日数'];
+    var q = function (v) { return '"' + String(v == null ? '' : v).replace(/"/g, '""') + '"'; };
+    var lines = [head.join(',')].concat(adminRows.map(function (r) {
+      return [r.name, r.uid, fmtJst(r.first), fmtJst(r.last), r.count, r.posts, r.streak].map(q).join(',');
+    }));
+    var blob = new Blob(['\ufeff' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' });
+    var url = URL.createObjectURL(blob), a = document.createElement('a');
+    a.href = url; a.download = 'food-log-logins.csv';
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+    toast('CSVを書き出しました');
+  }
+
   function onUser(u) {
     if (store && store.stop) store.stop();
     store = null; stopChat(); resetState(); ready = false; pendingAct = null; closeSheet();
@@ -1501,6 +1634,7 @@
       return Object.keys(patch).length ? ref.set(patch, { merge: true }) : null;
     }).catch(function () {}).then(function () {
       if (me.id !== u.uid) return;
+      recordLogin(u.uid); checkAdmin(u.uid);
       store = makeDb(fdb); route();
     });
   }
